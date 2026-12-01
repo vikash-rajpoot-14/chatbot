@@ -1,0 +1,15 @@
+services:
+  db:
+    image: pgvector/pgvector:pg17
+    environment: { POSTGRES_USER: maya, POSTGRES_PASSWORD: maya, POSTGRES_DB: maya }
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck: { test: ["CMD-SHELL", "pg_isready -U maya"], interval: 5s, retries: 10 }
+  app:
+    build: .
+    env_file: .env
+    environment:
+      APP_ENV: dev
+      DB_URI: postgresql://maya:maya@db:5432/maya
+    ports: ["8501:8501"]
+    depends_on: { db: { condition: service_healthy } }
+volumes: { pgdata: {} }

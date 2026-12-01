@@ -1,0 +1,17 @@
+# Secrets: never commit
+.env
+.streamlit/secrets.toml
+
+# Python / tooling
+__pycache__/
+*.py[oc]
+.venv/
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+build/
+dist/
+
+# Local state
+*.sqlite*
+.DS_Store

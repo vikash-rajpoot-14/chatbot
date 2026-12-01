@@ -1,0 +1,7 @@
+[server]
+# Rerun automatically when a .py file is saved (handy locally, harmless in the cloud).
+runOnSave = true
+
+[client]
+# Hide Streamlit's developer menu items from end users.
+toolbarMode = "minimal"
