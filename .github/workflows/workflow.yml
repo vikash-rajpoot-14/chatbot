@@ -1,0 +1,142 @@
+# CI for Maya. Gates, cheapest first:
+#   1. unit tests     every push and pull request (no secrets, seconds; a Redis service for the cache test)
+#   2. docker build   every push and pull request (proves the image builds)
+#   3. evals          on main, only when the repository variable RUN_EVALS is "true"
+#                     (needs secrets OPENAI_API_KEY and LANGSMITH_API_KEY; costs a few cents)
+#   4. deploy         on main: build the image, push it to ECR, roll it out to the EKS cluster
+#                     (needs the secrets listed on the deploy job, in the GitHub environment named there)
+
+name: ai-chatbot-service
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  AWS_REGION: us-east-1
+  EKS_CLUSTER: ai-chatbot
+  ECR_REPOSITORY: ai-chatbot
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      redis:                            # for tests/test_semantic_cache.py
+        image: redis:8
+        ports: ["6379:6379"]
+        options: --health-cmd "redis-cli ping" --health-interval 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.13", cache: pip }
+      - run: pip install -r requirements.txt pytest
+      - run: pytest -q
+        env:
+          MODEL: scripted:test          # settings need a value; tests never call a model
+          REDIS_URL: redis://localhost:6379
+
+  docker:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t maya:${{ github.sha }} .
+
+  evals:
+    needs: test
+    if: github.ref == 'refs/heads/main' && vars.RUN_EVALS == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.13", cache: pip }
+      - run: pip install -r requirements.txt
+      - run: python evals/run_evals.py
+        env:
+          MODEL: ${{ vars.MODEL || 'openai:gpt-5.4-mini' }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          LANGSMITH_TRACING: "true"
+          LANGSMITH_API_KEY: ${{ secrets.LANGSMITH_API_KEY }}
+          LANGSMITH_PROJECT: maya-chatbot-evals
+
+  deploy:
+    needs: [test, docker]
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    # Must match the name of the GitHub environment that holds the secrets
+    # (Settings > Environments). A wrong name gives empty secrets and the first step fails.
+    environment: production
+    concurrency: deploy                 # one rollout at a time
+    steps:
+      - name: Check the secrets are visible
+        env:
+          MODEL: ${{ secrets.MODEL }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+        run: |
+          for name in MODEL OPENAI_API_KEY AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY; do
+            if [ -z "${!name}" ]; then
+              echo "::error::Secret $name is empty. Add it to this job's GitHub environment, and check the environment name."
+              exit 1
+            fi
+          done
+
+      - uses: actions/checkout@v4
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build and push the image
+        env:
+          IMAGE: ${{ steps.ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}
+        run: |
+          docker build -t "$IMAGE:${{ github.sha }}" -t "$IMAGE:latest" .
+          docker push "$IMAGE:${{ github.sha }}"
+          docker push "$IMAGE:latest"
+
+      - name: Connect kubectl to the cluster
+        run: aws eks update-kubeconfig --name "$EKS_CLUSTER" --region "$AWS_REGION"
+
+      - name: Copy the GitHub secrets into the cluster
+        env:
+          MODEL: ${{ secrets.MODEL }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          EMBEDDINGS: ${{ secrets.EMBEDDINGS }}
+          GMAIL_ADDRESS: ${{ secrets.GMAIL_ADDRESS }}
+          GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
+          LANGSMITH_API_KEY: ${{ secrets.LANGSMITH_API_KEY }}
+        run: |
+          # DB_URI is not copied: the app uses the Postgres inside the cluster (k8s/postgres.yaml).
+          args=(--from-literal=MODEL="$MODEL" --from-literal=OPENAI_API_KEY="$OPENAI_API_KEY")
+          # Optional values: an empty one is left out so the app's own default applies.
+          for name in EMBEDDINGS GMAIL_ADDRESS GMAIL_APP_PASSWORD LANGSMITH_API_KEY; do
+            if [ -n "${!name}" ]; then args+=(--from-literal="$name=${!name}"); fi
+          done
+          # Tracing is switched on only when there is a key to send traces with.
+          if [ -n "$LANGSMITH_API_KEY" ]; then
+            args+=(--from-literal=LANGSMITH_TRACING=true --from-literal=LANGSMITH_PROJECT=maya-chatbot)
+          fi
+          kubectl create secret generic ai-chatbot-env "${args[@]}" --dry-run=client -o yaml | kubectl apply -f -
+
+          # The database password is generated once and then kept: changing it later would lock the app out.
+          kubectl get secret postgres-auth >/dev/null 2>&1 ||
+            kubectl create secret generic postgres-auth --from-literal=password="$(openssl rand -hex 24)"
+
+      - name: Roll out
+        env:
+          IMAGE: ${{ steps.ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}
+        run: |
+          kubectl apply -f k8s/postgres.yaml -f k8s/redis.yaml
+          sed "s|image: .*/$ECR_REPOSITORY:latest|image: $IMAGE:${{ github.sha }}|" k8s/app.yaml | kubectl apply -f -
+          kubectl rollout status statefulset/postgres --timeout=300s
+          kubectl rollout status deployment/redis --timeout=180s
+          kubectl rollout status deployment/ai-chatbot --timeout=300s

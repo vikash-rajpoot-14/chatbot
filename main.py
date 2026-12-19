@@ -10,21 +10,22 @@ Who the user is:
 """
 
 import re
-import smtplib
 import uuid
 
 import streamlit as st
 from langchain.chat_models import init_chat_model
+from langchain_openai import OpenAIEmbeddings
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.store.memory import InMemoryStore
 from pydantic import ValidationError
 
 from agent import (
     build_agent,
-    clear_pending_email,
     list_threads,
     load_state,
     new_id,
+    pending_email,
+    resume_email,
     save_thread_title,
     stream_reply,
     take_quota,
@@ -33,8 +34,9 @@ from agent import (
 import costs
 from db import connect_db
 from observability import configure_logging, log, record_feedback
+from semantic_cache import RedisAnswerCache
 from settings import Settings, get_settings
-from tools import Context, send_email
+from tools import Context, smtp_send
 
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
@@ -72,8 +74,27 @@ def get_agent():
     fallback = None
     if settings.fallback_model:
         fallback = init_chat_model(settings.fallback_model, timeout=settings.model_timeout_s)
-    return build_agent(model, checkpointer=checkpointer, store=store,
-                       email_enabled=settings.email_enabled, fallback_model=fallback)
+    mailer = None
+    if settings.email_enabled:
+        def mailer(draft: dict) -> None:
+            smtp_send(draft, settings.gmail_address, settings.gmail_app_password.get_secret_value())
+            log.info("email.sent", to_domain=draft["to"].rsplit("@", 1)[-1])
+    return build_agent(model, checkpointer=checkpointer, store=store, mailer=mailer, fallback_model=fallback)
+
+
+@st.cache_resource(show_spinner="Connecting to the semantic cache...")
+def get_answer_cache() -> RedisAnswerCache | None:
+    if not settings.redis_url:
+        log.info("semantic_cache.off", reason="REDIS_URL not set")
+        return None
+    embeddings = OpenAIEmbeddings(model=settings.embeddings_model)
+    try:
+        return RedisAnswerCache(settings.redis_url.get_secret_value(), embeddings.embed_query,
+                                distance_threshold=settings.semantic_cache_distance,
+                                ttl_s=settings.semantic_cache_ttl_s)
+    except Exception as error:               # Redis down or without the query engine: chat still works
+        log.error("semantic_cache.unavailable", error=str(error))
+        return None
 
 
 _logging()
@@ -145,7 +166,7 @@ can_email = settings.email_enabled and (not settings.allowed or user_id in setti
 recipient = ""
 if can_email:
     sb.divider()
-    recipient = sb.text_input("Email recipient", help="Maya drafts to this address. Nothing is sent until you click Send.")
+    recipient = sb.text_input("Email recipient", help="Maya emails this address. You approve every email before it is sent.")
     recipient = recipient.strip()
     if recipient and not EMAIL_RE.match(recipient):
         sb.error("That does not look like an email address.")
@@ -195,55 +216,29 @@ state = load_state(agent, user_id, thread_id)
 for message in visible_history(state):
     with st.chat_message(message["role"]):
         st.markdown(message["content"])
-        if turn := st.session_state.turn_costs.get((thread_id, message["content"])):
+        if message.get("cached"):
+            st.caption("⚡ Answered from the semantic cache (Redis) · $0")
+        elif turn := st.session_state.turn_costs.get((thread_id, message["content"])):
             st.caption(f"{_money(turn)}")
         run_id = st.session_state.feedback_runs.get((thread_id, message["content"]))
         if run_id and tracing:
             st.feedback("thumbs", key=f"fb-{run_id}", on_change=_on_feedback, args=(run_id,))
 
-if pending := state.get("pending_email"):
-    with st.container(border=True):
-        st.subheader("Review email before sending")
-        st.write(f"**To:** {pending['to']}")
-        st.write(f"**Subject:** {pending['subject']}")
-        st.text(pending["body"])
-        send_col, discard_col = st.columns(2)
-        if send_col.button("Send this email", type="primary", disabled=not can_email):
-            try:
-                send_email(pending, settings.gmail_address, settings.gmail_app_password.get_secret_value())
-            except (OSError, RuntimeError, smtplib.SMTPException) as error:
-                log.error("email.failed", user_id=user_id, error=str(error))
-                st.error(f"Email was not sent: {error}")
-            else:
-                log.info("email.sent", user_id=user_id, thread_id=thread_id)
-                clear_pending_email(agent, user_id, thread_id)
-                st.toast("Email sent.")
-                st.rerun()
-        if discard_col.button("Discard draft"):
-            clear_pending_email(agent, user_id, thread_id)
-            st.rerun()
 
-if prompt := st.chat_input("Ask Maya anything", max_chars=settings.max_message_chars):
-    with st.chat_message("user"):
-        st.markdown(prompt)
-    if not take_quota(store, user_id, settings.max_messages_per_day):
-        st.warning(f"You reached today's limit of {settings.max_messages_per_day} messages. Come back tomorrow.")
-        st.stop()
-    if settings.max_daily_cost_usd and costs.today_cost(store).usd >= settings.max_daily_cost_usd:
-        log.warning("cost.daily_cap_reached", cap=settings.max_daily_cost_usd)
-        st.warning("Maya has reached today's spending limit. Please try again tomorrow.")
-        st.stop()
+def run_turn(make_stream) -> None:
+    """Stream one agent turn into an assistant bubble, then record its cost and feedback id.
+
+    make_stream(run_id, result) returns the token generator (a new message or a resumed email).
+    """
     run_id = str(uuid.uuid4())                 # = the LangSmith trace id, so feedback lands on this turn
+    turn_result: dict = {}
     with st.chat_message("assistant"):
         try:
-            turn_result: dict = {}
-            st.write_stream(stream_reply(agent, prompt, ctx, thread_id, run_id, env=settings.app_env,
-                                         result=turn_result))
+            st.write_stream(make_stream(run_id, turn_result))
         except Exception:
             log.exception("chat.failed", user_id=user_id, thread_id=thread_id, run_id=run_id)
             st.error("Sorry, something went wrong on my side. Please try again in a moment.")
             st.stop()
-    save_thread_title(store, user_id, thread_id, prompt)
     turn_usage = turn_result.get("usage")
     if turn_usage is not None:
         costs.record(store, user_id, thread_id, turn_usage)
@@ -253,4 +248,45 @@ if prompt := st.chat_input("Ask Maya anything", max_chars=settings.max_message_c
         st.session_state.feedback_runs[(thread_id, bubbles[-1]["content"])] = run_id
         if turn_usage is not None:
             st.session_state.turn_costs[(thread_id, bubbles[-1]["content"])] = turn_usage
-    st.rerun()                                 # redraw from saved state: feedback widget, email draft
+
+
+# Human in the loop: Maya called send_email and the run is paused until the user decides.
+draft = pending_email(agent, user_id, thread_id)
+if draft is not None:
+    with st.container(border=True):
+        st.subheader("Approve this email?")
+        st.write(f"**To:** {recipient or '— enter a recipient in the sidebar —'}")
+        subject = st.text_input("Subject", value=draft.get("subject", ""), key=f"hitl-subject-{draft['id']}")
+        body = st.text_area("Body", value=draft.get("body", ""), height=220, key=f"hitl-body-{draft['id']}")
+        send_col, cancel_col = st.columns(2)
+        decision = None
+        if send_col.button("Send email", type="primary", disabled=not (can_email and recipient)):
+            if (subject, body) == (draft.get("subject"), draft.get("body")):
+                decision = {"type": "approve"}
+            else:
+                decision = {"type": "edit",
+                            "edited_action": {"name": "send_email", "args": {"subject": subject, "body": body}}}
+        if cancel_col.button("Cancel"):
+            decision = {"type": "reject", "message": "The user cancelled this email. Do not send it."}
+    if decision is not None:
+        log.info("email.decision", user_id=user_id, thread_id=thread_id, decision=decision["type"])
+        run_turn(lambda run_id, result: resume_email(agent, decision, ctx, thread_id, run_id,
+                                                     env=settings.app_env, result=result))
+        st.rerun()
+
+if prompt := st.chat_input("Approve or cancel the email above first" if draft else "Ask Maya anything",
+                           max_chars=settings.max_message_chars, disabled=draft is not None):
+    with st.chat_message("user"):
+        st.markdown(prompt)
+    if not take_quota(store, user_id, settings.max_messages_per_day):
+        st.warning(f"You reached today's limit of {settings.max_messages_per_day} messages. Come back tomorrow.")
+        st.stop()
+    if settings.max_daily_cost_usd and costs.today_cost(store).usd >= settings.max_daily_cost_usd:
+        log.warning("cost.daily_cap_reached", cap=settings.max_daily_cost_usd)
+        st.warning("Maya has reached today's spending limit. Please try again tomorrow.")
+        st.stop()
+    run_turn(lambda run_id, result: stream_reply(agent, prompt, ctx, thread_id, run_id,
+                                                 env=settings.app_env, result=result,
+                                                 cache=get_answer_cache()))
+    save_thread_title(store, user_id, thread_id, prompt)
+    st.rerun()                                 # redraw from saved state: feedback widget, email approval

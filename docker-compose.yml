@@ -4,12 +4,16 @@ services:
     environment: { POSTGRES_USER: maya, POSTGRES_PASSWORD: maya, POSTGRES_DB: maya }
     volumes: [pgdata:/var/lib/postgresql/data]
     healthcheck: { test: ["CMD-SHELL", "pg_isready -U maya"], interval: 5s, retries: 10 }
+  redis:
+    image: redis:8                     # includes the query engine the semantic cache needs
+    healthcheck: { test: ["CMD", "redis-cli", "ping"], interval: 5s, retries: 10 }
   app:
     build: .
     env_file: .env
     environment:
       APP_ENV: dev
       DB_URI: postgresql://maya:maya@db:5432/maya
+      REDIS_URL: redis://redis:6379
     ports: ["8501:8501"]
-    depends_on: { db: { condition: service_healthy } }
+    depends_on: { db: { condition: service_healthy }, redis: { condition: service_healthy } }
 volumes: { pgdata: {} }

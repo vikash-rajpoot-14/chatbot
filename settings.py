@@ -49,6 +49,12 @@ class Settings(BaseSettings):
     # Comma-separated emails that see app-wide cost totals. In dev everyone does.
     admin_emails: str = Field(default="", validation_alias="ADMIN_EMAILS")
 
+    # --- semantic answer cache (Redis 8 / Redis Stack; see semantic_cache.py) ---
+    redis_url: SecretStr | None = Field(default=None, validation_alias="REDIS_URL")    # unset = no cache
+    # Cosine distance (0-2). Lower = stricter. Measured values are in semantic_cache.py.
+    semantic_cache_distance: float = Field(default=0.15, ge=0, le=2, validation_alias="SEMANTIC_CACHE_DISTANCE")
+    semantic_cache_ttl_s: int = Field(default=86_400, gt=0, validation_alias="SEMANTIC_CACHE_TTL_S")
+
     # --- email -------------------------------------------------------------
     gmail_address: str = Field(default="", validation_alias="GMAIL_ADDRESS")
     gmail_app_password: SecretStr = Field(default=SecretStr(""), validation_alias="GMAIL_APP_PASSWORD")
@@ -78,6 +84,8 @@ class Settings(BaseSettings):
     def _rules(self) -> "Settings":
         if self.model.startswith("openai:") and not self.openai_api_key:
             raise ValueError("MODEL uses OpenAI but OPENAI_API_KEY is not set")
+        if self.redis_url and not self.openai_api_key:
+            raise ValueError("REDIS_URL enables the semantic cache, which needs OPENAI_API_KEY for embeddings")
         if self.is_prod:
             problems = []
             if not self.db_uri:

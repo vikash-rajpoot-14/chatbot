@@ -1,0 +1,62 @@
+# Postgres with pgvector, inside the cluster. Chats and memories live on an EBS volume.
+# The password comes from the Secret "postgres-auth", which the deploy job creates once.
+
+# EKS Auto Mode provisions volumes only through this provisioner (the built-in gp2 class does not work).
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: auto-ebs
+provisioner: ebs.csi.eks.amazonaws.com
+volumeBindingMode: WaitForFirstConsumer
+reclaimPolicy: Retain                   # deleting the claim keeps the disk, so data is not lost by accident
+parameters:
+  type: gp3
+  encrypted: "true"
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+spec:
+  clusterIP: None
+  selector: { app: postgres }
+  ports: [{ port: 5432 }]
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: postgres
+spec:
+  serviceName: postgres
+  replicas: 1
+  selector:
+    matchLabels: { app: postgres }
+  template:
+    metadata:
+      labels: { app: postgres }
+    spec:
+      containers:
+        - name: postgres
+          image: pgvector/pgvector:pg17
+          ports: [{ containerPort: 5432 }]
+          env:
+            - { name: POSTGRES_USER, value: maya }
+            - { name: POSTGRES_DB, value: maya }
+            - name: POSTGRES_PASSWORD
+              valueFrom: { secretKeyRef: { name: postgres-auth, key: password } }
+            # A fresh EBS volume has a lost+found folder at its root; Postgres needs an empty one.
+            - { name: PGDATA, value: /var/lib/postgresql/data/pgdata }
+          readinessProbe:
+            exec: { command: ["pg_isready", "-U", "maya"] }
+            periodSeconds: 5
+          resources:
+            requests: { cpu: 100m, memory: 256Mi }
+            limits: { memory: 512Mi }
+          volumeMounts:
+            - { name: data, mountPath: /var/lib/postgresql/data }
+  volumeClaimTemplates:
+    - metadata: { name: data }
+      spec:
+        storageClassName: auto-ebs
+        accessModes: [ReadWriteOnce]
+        resources: { requests: { storage: 5Gi } }

@@ -1,0 +1,56 @@
+# The Maya Streamlit app.
+# Settings come from the Secret "ai-chatbot-env" (the deploy job fills it from GitHub secrets)
+# plus the in-cluster addresses of Postgres and Redis below.
+apiVersion: v1
+kind: Service
+metadata:
+  name: ai-chatbot
+spec:
+  # ClusterIP = not reachable from the internet. Open it with:
+  #   kubectl port-forward svc/ai-chatbot 8501:8501   then http://localhost:8501
+  # Do not make this public while APP_ENV is dev: dev mode has no sign-in.
+  type: ClusterIP
+  selector: { app: ai-chatbot }
+  ports: [{ port: 8501, targetPort: 8501 }]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ai-chatbot
+spec:
+  replicas: 1                           # Streamlit keeps each session in one process; more replicas need sticky sessions
+  selector:
+    matchLabels: { app: ai-chatbot }
+  template:
+    metadata:
+      labels: { app: ai-chatbot }
+    spec:
+      securityContext: { runAsNonRoot: true, runAsUser: 1000 }
+      containers:
+        - name: app
+          # The deploy job replaces ":latest" with the commit it just built.
+          image: 129898826397.dkr.ecr.us-east-1.amazonaws.com/ai-chatbot:latest
+          ports: [{ containerPort: 8501 }]
+          envFrom:
+            - secretRef: { name: ai-chatbot-env }
+          env:
+            # The image defaults to prod, which refuses to start without LangSmith keys and
+            # Google sign-in. Switch back to prod once those secrets exist.
+            - { name: APP_ENV, value: dev }
+            - name: POSTGRES_PASSWORD
+              valueFrom: { secretKeyRef: { name: postgres-auth, key: password } }
+            - { name: DB_URI, value: "postgresql://maya:$(POSTGRES_PASSWORD)@postgres:5432/maya" }
+            - { name: REDIS_URL, value: "redis://redis:6379" }
+          startupProbe:
+            httpGet: { path: /_stcore/health, port: 8501 }
+            periodSeconds: 5
+            failureThreshold: 24        # up to 2 minutes to start
+          readinessProbe:
+            httpGet: { path: /_stcore/health, port: 8501 }
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: { path: /_stcore/health, port: 8501 }
+            periodSeconds: 30
+          resources:
+            requests: { cpu: 250m, memory: 512Mi }
+            limits: { memory: 1Gi }

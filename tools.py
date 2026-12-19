@@ -1,22 +1,23 @@
-"""The agent's tools, plus the SMTP send that only a human can trigger.
+"""The agent's tools, plus the SMTP function behind send_email.
 
 Rules that make these safe in production:
 - Identity (user_id) and the recipient come from runtime.context, set by the
   app. The model never chooses whose memories it touches or who gets mail.
-- draft_email only writes a draft into the conversation state. Sending is a
-  separate function the UI calls after the user clicks "Send".
+- send_email is paused by HumanInTheLoopMiddleware (see agent.py) before it
+  runs. It only executes after the user approves (or edits) it in the app.
+- SMTP credentials live in the `mailer` closure, never in state or context,
+  so they never reach the model or a trace.
 """
 
 import re
 import smtplib
 import ssl
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from email.message import EmailMessage
 
-from langchain.messages import ToolMessage
 from langchain.tools import ToolRuntime, tool
-from langgraph.types import Command
 
 SECRET_PATTERN = re.compile(r"password|passcode|\bpin\b|cvv|api[ _-]?key|secret|card number", re.I)
 
@@ -37,24 +38,32 @@ def remember(fact: str, runtime: ToolRuntime[Context]) -> str:
     return "Saved that for future conversations."
 
 
-@tool
-def draft_email(subject: str, body: str, runtime: ToolRuntime[Context]) -> Command | str:
-    """Prepare an email draft to the recipient the user entered in the app. This does NOT send it."""
-    recipient = runtime.context.recipient_email.strip()
-    if not recipient:
-        return "No draft was created. Ask the user to enter a recipient in the sidebar first."
-    if runtime.state.get("pending_email"):
-        return "A draft is already waiting for review. Ask the user to send or discard it first."
-    draft = {"to": recipient, "subject": subject[:200], "body": body[:5000]}
-    return Command(update={
-        "pending_email": draft,
-        "messages": [ToolMessage("Draft created, NOT sent. The user must review and click Send in the app.",
-                                 tool_call_id=runtime.tool_call_id)],
-    })
+Mailer = Callable[[dict], None]
 
 
-def send_email(draft: dict, sender: str, app_password: str) -> None:
-    """Send a reviewed draft through Gmail SMTP. Called by the UI, never by the model."""
+def make_send_email(mailer: Mailer):
+    """Build the send_email tool around a mailer (real SMTP in the app, a fake in tests)."""
+
+    @tool
+    def send_email(subject: str, body: str, runtime: ToolRuntime[Context]) -> str:
+        """Send an email to the recipient the user entered in the app.
+
+        The user is asked to approve, edit or cancel it before it is sent.
+        """
+        recipient = runtime.context.recipient_email.strip()
+        if not recipient:
+            return "Not sent: no recipient. Ask the user to enter one in the sidebar first."
+        try:
+            mailer({"to": recipient, "subject": subject[:200], "body": body[:5000]})
+        except (OSError, RuntimeError, smtplib.SMTPException) as error:
+            return f"Not sent: the mail server failed ({type(error).__name__}). Tell the user to try again later."
+        return "Email sent. The user approved it."
+
+    return send_email
+
+
+def smtp_send(draft: dict, sender: str, app_password: str) -> None:
+    """Send an approved email through Gmail SMTP."""
     if not sender or not app_password:
         raise RuntimeError("Email is not configured (GMAIL_ADDRESS / GMAIL_APP_PASSWORD).")
     message = EmailMessage()

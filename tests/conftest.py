@@ -43,9 +43,32 @@ def ai(text: str = "", **tool_calls: Any) -> AIMessage:
 
 
 @pytest.fixture
-def make_agent():
+def outbox() -> list[dict]:
+    """Emails the fake mailer 'sent'. Tests never touch SMTP."""
+    return []
+
+
+@pytest.fixture
+def make_agent(outbox):
     def _make(*script: AIMessage):
         model = ScriptedChatModel(script=list(script), calls=[])
         store = InMemoryStore()
-        return build_agent(model, checkpointer=InMemorySaver(), store=store), model, store
+        agent = build_agent(model, checkpointer=InMemorySaver(), store=store, mailer=outbox.append)
+        return agent, model, store
     return _make
+
+
+class FakeAnswerCache:
+    """Exact-match stand-in for RedisAnswerCache (the Redis one has its own test)."""
+
+    def __init__(self) -> None:
+        self.entries: dict[tuple[str, str], str] = {}
+
+    def lookup(self, user_id: str, question: str) -> str | None:
+        return self.entries.get((user_id, question))
+
+    def save(self, user_id: str, question: str, answer: str) -> None:
+        self.entries[(user_id, question)] = answer
+
+    def forget_user(self, user_id: str) -> None:
+        self.entries = {k: v for k, v in self.entries.items() if k[0] != user_id}
