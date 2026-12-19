@@ -140,3 +140,12 @@ jobs:
           kubectl rollout status statefulset/postgres --timeout=300s
           kubectl rollout status deployment/redis --timeout=180s
           kubectl rollout status deployment/ai-chatbot --timeout=300s
+
+      - name: Health check through the service
+        run: |
+          # Calls the app the way other pods would (service name, port 8501), so this also proves
+          # the Service routes to the pod. The pod's own probes only check the container directly.
+          kubectl delete pod health-check --ignore-not-found
+          kubectl run health-check --rm -i --restart=Never --image=curlimages/curl:8.11.1 -- \
+            -fsS --retry 5 --retry-delay 3 --retry-connrefused --max-time 10 \
+            http://ai-chatbot:8501/_stcore/health
